@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>📚 Market depth — box trader</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0f1420; --card:#171e2e; --mut:#8b95ab; --fg:#e6ebf5; --line:#263049; }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 -apple-system,Segoe UI,Roboto,sans-serif }
+  header { padding:12px 16px 8px; display:flex; flex-wrap:wrap; gap:10px; align-items:baseline; position:sticky; top:0; background:var(--bg); z-index:5 }
+  h1 { font-size:18px; margin:0 }
+  .mut { color:var(--mut); font-size:12px }
+  .wrap { padding:0 12px 24px; display:grid; gap:10px; max-width:1400px; margin:0 auto }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px }
+  .card h2 { font-size:14px; margin:0 0 2px }
+  .card p { margin:0 0 6px }
+  .stack { display:grid; gap:0 }
+  .stack .card { border-radius:0; border-top:none }
+  .stack .card:first-child { border-radius:10px 10px 0 0; border-top:1px solid var(--line) }
+  .stack .card:last-child { border-radius:0 0 10px 10px }
+  .chart { position:relative; height:210px } .chart.tall { height:240px }
+  .btns button { background:#222b40; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 10px; margin-right:4px; cursor:pointer }
+  .btns button.on { background:#33508a }
+  table { width:100%; border-collapse:collapse; font-size:12.5px }
+  th, td { padding:4px 6px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap }
+  th:nth-child(-n+3), td:nth-child(-n+3) { text-align:left }
+  .thin { color:#ff7a7a } .ok { color:#7ee39b }
+  .kpis { display:flex; flex-wrap:wrap; gap:8px }
+  .kpi { background:#1d2538; border-radius:8px; padding:8px 10px; flex:1; min-width:130px }
+  .kpi b { font-size:18px; display:block }
+</style>
+</head>
+<body>
+<header>
+  <h1>📚 Market depth</h1>
+  <span class="btns" id="rng"><button data-h="6">6 h</button><button data-h="24" class="on">24 h</button><button data-h="48">48 h</button><button data-h="168">7 days</button></span>
+  <span class="btns" id="frm"><button data-f="" class="on">5m + 15m</button><button data-f="_15m">15m only</button><button data-f="_5m">5m only</button></span>
+  <span class="mut" id="upd">loading…</span>
+</header>
+<div class="wrap">
+  <div class="card">
+    <h2>Right now vs. normal</h2>
+    <p class="mut">Contracts at the best price (both sides, BTC/ETH/SOL/XRP, 5m + 15m), last 30 min vs. the median of the shown range.</p>
+    <div class="kpis" id="kpis"></div>
+  </div>
+  <div class="stack">
+    <div class="card">
+      <h2>Our boxes (every 10 min)</h2>
+      <p class="mut">All live cards: boxed (green, up), sold back (red, down), P&amp;L $ (gold line, right axis). Same time axis as every chart below.</p>
+      <div class="chart tall"><canvas id="c3"></canvas></div>
+    </div>
+    <div class="card">
+      <h2>Size at the best price</h2>
+      <p class="mut">Median contracts at the best ask (log scale). Lower = thinner = fewer boxes finish.</p>
+      <div class="chart"><canvas id="c1"></canvas></div>
+    </div>
+    <div class="card">
+      <h2>Contracts within 2¢ of the best price</h2>
+      <p class="mut">What a box could buy without paying more than 2¢ extra (log scale).</p>
+      <div class="chart"><canvas id="c2"></canvas></div>
+    </div>
+    <div class="card">
+      <h2>Best price: UP + DOWN on the same exchange (¢)</h2>
+      <p class="mut">Median cost of buying both sides at the best asks on one exchange. Lower = tighter = cheaper boxes. (Our boxes pair two exchanges, so this is a tightness gauge, not our exact box price.)</p>
+      <div class="chart"><canvas id="c4"></canvas></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Latest books</h2>
+    <p class="mut">Best ask (¢) and size at it, per side. Red = under 15 contracts (less than one normal box).</p>
+    <div style="overflow-x:auto"><table id="tbl"></table></div>
+  </div>
+</div>
+<script>
+const VEN = { pm:['Polymarket','#4f8cff'], kal:['Kalshi','#36c48f'], gem:['Gemini','#b07cff'], cdc:['Crypto.com','#ffb547'] };
+let D = null, hrs = 24, fsel = '', charts = [];
+const tz = {timeZone:'America/Denver'};
+const fmtT = t => new Date(t*1000).toLocaleString('en-US',{...tz,weekday:'short',hour:'numeric',minute:'2-digit'});
+const fmtTick = t => new Date(t*1000).toLocaleString('en-US', hrs > 30 ? {...tz,weekday:'short',hour:'numeric'} : {...tz,hour:'numeric',minute:'2-digit'});
+const med = a => { a = a.filter(x => x != null).sort((x,y)=>x-y); return a.length ? a[Math.floor(a.length/2)] : null; };
+const AXW = 52;                 // fixed axis widths → every chart's plot area lines up exactly
+const fit = s => { s.width = AXW; };
+function baseOpts(cut, ylog, rightAxis) {
+  const step = hrs <= 6 ? 3600 : hrs <= 24 ? 3*3600 : hrs <= 48 ? 6*3600 : 24*3600;
+  return { responsive:true, maintainAspectRatio:false, animation:false,
+    interaction:{ mode:'nearest', axis:'x', intersect:false },
+    scales:{
+      x:{ type:'linear', min:cut, max:D.updated, offset:false, bounds:'ticks',
+          afterBuildTicks:a => { const t=[]; for (let v=Math.ceil(cut/step)*step; v<=D.updated; v+=step) t.push({value:v}); a.ticks=t; },
+          ticks:{ color:'#8b95ab', callback:v => fmtTick(v), maxRotation:0 }, grid:{ color:'#1f2840' } },
+      y:{ type:ylog?'logarithmic':'linear', afterFit:fit, ticks:{ color:'#8b95ab' }, grid:{ color:'#263049' } },
+      y2:{ position:'right', afterFit:fit, grid:{ display:false }, ticks:{ color: rightAxis ? '#ffd23c' : 'transparent' } } },
+    plugins:{ legend:{ labels:{ color:'#e6ebf5', boxWidth:12 } },
+              tooltip:{ callbacks:{ title:i => i.length ? fmtT(i[0].parsed.x) : '' } } } };
+}
+function draw() {
+  charts.forEach(c => c.destroy()); charts = [];
+  const cut = D.updated - hrs*3600, s = D.series;
+  const few = s.t.filter(t => t >= cut).length < 30;
+  const sets = key => Object.entries(VEN).map(([v,[n,c]]) => ({ label:n, borderColor:c, backgroundColor:c, borderWidth:1.6, tension:.25,
+      pointRadius: few ? 2 : 0, yAxisID:'y',
+      data: s.t.map((t,i) => ({ x:t+300, y:(s[`${v}_${key}${fsel}`]||[])[i] })).filter(p => p.x >= cut && p.y != null) }));
+  // boxes chart (same 10-min buckets, plotted at the bucket middle like the depth lines)
+  const h = D.hours, sel = h.t.map((t,i) => t >= cut ? i : -1).filter(i => i >= 0);
+  const bo = baseOpts(cut, false, true); bo.scales.y.stacked = true; bo.scales.x.offset = false;
+  // put both zeros on the same line: symmetric ranges for counts and P&L
+  const mB = Math.max(1, ...sel.map(i => Math.max(h.boxed[i], h.sold[i]))), mP = Math.max(1, ...sel.map(i => Math.abs(h.pnl[i])));
+  bo.scales.y.min = -mB; bo.scales.y.max = mB; bo.scales.y2.min = -mP; bo.scales.y2.max = mP;
+  const bar = { type:'bar', barPercentage:1, categoryPercentage:1, yAxisID:'y', stack:'s' };
+  charts.push(new Chart(document.getElementById('c3'), { data:{ datasets:[
+      { ...bar, label:'boxed', data:sel.map(i => ({ x:h.t[i]+300, y:h.boxed[i] })), backgroundColor:'#36c48f' },
+      { ...bar, label:'sold back', data:sel.map(i => ({ x:h.t[i]+300, y:-h.sold[i] })), backgroundColor:'#ff6b6b' },
+      { type:'line', label:'P&L $', data:sel.map(i => ({ x:h.t[i]+300, y:h.pnl[i] })), borderColor:'#ffd23c', backgroundColor:'#ffd23c', pointRadius:0, borderWidth:1.3, yAxisID:'y2' } ] },
+    options:bo }));
+  const line = (id, key, log) => charts.push(new Chart(document.getElementById(id), { type:'line', data:{ datasets:sets(key) }, options:baseOpts(cut, log, false) }));
+  line('c1','top',true); line('c2','2c',true); line('c4','sum',false);
+  charts[3].options.scales.y.grace = 1; charts[3].update();
+  // KPIs
+  const k = document.getElementById('kpis'); k.innerHTML = '';
+  const inR = s.t.map((t,i) => t >= cut ? i : -1).filter(i => i >= 0), recent = s.t.map((t,i) => t >= D.updated-1800 ? i : -1).filter(i => i >= 0);
+  for (const [v,[n,c]] of Object.entries(VEN)) {
+    const now = med(recent.map(i => (s[`${v}_top${fsel}`]||[])[i])), norm = med(inR.map(i => (s[`${v}_top${fsel}`]||[])[i]));
+    const pr = med(recent.map(i => (s[`${v}_sum${fsel}`]||[])[i]));
+    const pct = now != null && norm ? Math.round(100*now/norm) : null;
+    k.insertAdjacentHTML('beforeend', `<div class="kpi" style="border-left:3px solid ${c}"><span class="mut">${n}</span><b>${now ?? '–'}</b><span class="${pct!=null&&pct<70?'thin':'ok'}">${pct!=null ? pct+'% of normal' : (v==='kal'&&fsel==='_5m' ? 'no 5m markets' : 'no data yet')}</span><div class="mut">UP+DOWN ${pr!=null ? pr+'¢' : '–'}</div></div>`);
+  }
+}
+function table() {
+  const t = document.getElementById('tbl');
+  const cell = (a,s) => a==null ? '<td>–</td><td>–</td>' : `<td>${Math.round(a*100)}¢</td><td class="${s<15?'thin':''}">${Math.round(s).toLocaleString()}</td>`;
+  t.innerHTML = '<tr><th>Exchange</th><th>Coin</th><th>Window</th><th>UP ask</th><th>size</th><th>DOWN ask</th><th>size</th><th>UP+DOWN</th></tr>' +
+    D.last.map(r => `<tr><td>${VEN[r.v][0]}</td><td>${r.c.toUpperCase()}</td><td>${r.fr}</td>${cell(r.ua,r.us)}${cell(r.da,r.ds)}<td>${r.ua!=null&&r.da!=null ? Math.round((r.ua+r.da)*1000)/10+'¢' : '–'}</td></tr>`).join('');
+}
+async function load() {
+  const r = await fetch('data.json?' + Date.now()); D = await r.json();
+  document.getElementById('upd').textContent = `updated ${fmtT(D.updated)} MT · refreshes every 10 min · depth recorded since ${D.series.t.length ? fmtT(D.series.t[0]) : '–'}`;
+  draw(); table();
+}
+document.getElementById('rng').onclick = e => { const b = e.target.closest('button'); if (!b) return;
+  hrs = +b.dataset.h; document.querySelectorAll('#rng button').forEach(x => x.classList.toggle('on', x === b)); draw(); };
+document.getElementById('frm').onclick = e => { const b = e.target.closest('button'); if (!b) return;
+  fsel = b.dataset.f; document.querySelectorAll('#frm button').forEach(x => x.classList.toggle('on', x === b)); draw(); };
+load(); setInterval(load, 300000);
+</script>
+</body>
+</html>
